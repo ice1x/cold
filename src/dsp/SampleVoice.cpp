@@ -107,16 +107,8 @@ void SampleVoice::setVelToCutoff(float octaves)
 void SampleVoice::setWheelCutoff(float octaves)
 {
     wheelCutoffOct = octaves;
-    // Recompute the static cutoff now so a held note responds live. The LFO / mod-env
-    // paths recompute per block/sample and add wheelCutoffOct there too, so this only
-    // matters for a plain (unmodulated) filter, where nothing else would update it.
     if (useFilter)
-    {
-        const float cutoff =
-            baseCutoff * std::pow(2.0f, lfoCutoffOct + velCutoffMod + wheelCutoffOct);
-        for (auto& f : filters)
-            f.setCutoff(cutoff);
-    }
+        applyFilter(); // a held note responds live
 }
 
 void SampleVoice::setHumanize(float pitchCents, float levelDb)
@@ -166,13 +158,23 @@ void SampleVoice::setFilter(float cutoffHz, float resonance, float type)
     baseCutoff = cutoffHz;
     baseResonance = resonance;
     baseType = type;
+    useFilter = true;
+    applyFilter();
+}
+
+void SampleVoice::applyFilter()
+{
+    // The base plus every block-rate / per-note offset. The mod envelope, when used,
+    // adds its own per-sample term in renderNextBlock.
+    const float cutoff = baseCutoff * std::pow(2.0f, lfoCutoffOct + velCutoffMod + wheelCutoffOct);
+    const float type = std::clamp(baseType + lfoTypeOff, 0.0f, 1.0f);
+    const float resonance = std::clamp(baseResonance + lfoResonanceOff, 0.1f, 20.0f);
     for (auto& f : filters)
     {
-        f.setCutoff(cutoffHz);
-        f.setResonance(resonance);
+        f.setCutoff(cutoff);
         f.setFilterType(type);
+        f.setResonance(resonance);
     }
-    useFilter = true;
 }
 
 void SampleVoice::setFilterEnabled(bool enabled)
@@ -201,8 +203,8 @@ void SampleVoice::setFilterLfoMod(float cutoffOctaves, float typeOffset, float r
     lfoCutoffOct = cutoffOctaves;
     lfoTypeOff = typeOffset;
     lfoResonanceOff = resonanceOffset;
-    hasLfoFilterMod = std::abs(cutoffOctaves) > 1.0e-6f || std::abs(typeOffset) > 1.0e-6f ||
-                      std::abs(resonanceOffset) > 1.0e-6f;
+    if (useFilter)
+        applyFilter();
 }
 
 void SampleVoice::setSample(const float* const* channels, int numChannels, int numFrames,
@@ -297,12 +299,9 @@ void SampleVoice::startNote(int newMidiNote, float velocity, int rootNote)
         f.reset();
     for (auto& f : highCutFilters)
         f.reset();
-    // Apply the per-note velocity->cutoff offset (plus any live mod-wheel offset) to
-    // the base cutoff. The LFO / mod-env paths recompute the cutoff each block/sample
-    // (adding both terms there), but a purely static filter keeps this value.
-    if (useFilter && (std::abs(velCutoffMod) > 1.0e-6f || std::abs(wheelCutoffOct) > 1.0e-6f))
-        for (auto& f : filters)
-            f.setCutoff(baseCutoff * std::pow(2.0f, velCutoffMod + wheelCutoffOct));
+    // Pick up this note's velocity -> cutoff offset.
+    if (useFilter)
+        applyFilter();
     active = true;
 }
 
@@ -363,30 +362,6 @@ void SampleVoice::renderNextBlock(float* const* out, int numOutChannels, int sta
 
     const double loopLen = static_cast<double>(loopEndFrame - loopStartFrame);
     const bool looping = mode != LoopMode::OneShot && loopLen > 0.0;
-
-    // When only the block-rate LFO modulates the filter (no per-sample mod env),
-    // apply its relative octave/offset around this voice's base once for the block.
-    if (useFilter && hasLfoFilterMod && !useModEnv)
-    {
-        const float cutoff =
-            baseCutoff * std::pow(2.0f, lfoCutoffOct + velCutoffMod + wheelCutoffOct);
-        const float type = std::clamp(baseType + lfoTypeOff, 0.0f, 1.0f);
-        const float resonance = std::clamp(baseResonance + lfoResonanceOff, 0.1f, 20.0f);
-        for (auto& f : filters)
-        {
-            f.setCutoff(cutoff);
-            f.setFilterType(type);
-            f.setResonance(resonance);
-        }
-    }
-    else if (useFilter && useModEnv)
-    {
-        // The mod envelope steers cutoff / type per sample below; the LFO resonance
-        // offset only needs setting once per block.
-        const float resonance = std::clamp(baseResonance + lfoResonanceOff, 0.1f, 20.0f);
-        for (auto& f : filters)
-            f.setResonance(resonance);
-    }
 
     for (int n = 0; n < numSamples; ++n)
     {

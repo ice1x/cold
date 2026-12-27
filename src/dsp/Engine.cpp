@@ -32,6 +32,7 @@ void Engine::setPolyphony(int numVoices)
     voices.resize(count);
     voiceNote.resize(count, -1);
     voiceAge.resize(count, 0);
+    voiceLayers.resize(count);
 
     for (size_t i = 0; i < count; ++i)
         configureVoice(static_cast<int>(i), currentIndex);
@@ -77,6 +78,56 @@ void Engine::setLayerMode(LayerMode newMode)
 void Engine::setLayers(const std::vector<Layer>& newLayers)
 {
     layers = newLayers;
+    refreshLayerVoices();
+}
+
+void Engine::refreshLayerVoices()
+{
+    for (size_t i = 0; i < voices.size(); ++i)
+    {
+        const auto playing = voiceLayers[i];
+        if (playing.position < 0 || !voices[i].isActive())
+            continue;
+        // The list can shrink (mute / solo), so fall back to a search by sample. A
+        // layer that left the list keeps the settings it was triggered with.
+        const auto matches = [&playing](const Layer& l)
+        { return l.sampleIndex == playing.sampleIndex; };
+        const auto position = static_cast<size_t>(playing.position);
+        if (position < layers.size() && matches(layers[position]))
+            applyLayerSettings(i, layers[position]);
+        else if (const auto it = std::find_if(layers.begin(), layers.end(), matches);
+                 it != layers.end())
+            applyLayerSettings(i, *it);
+    }
+}
+
+void Engine::applyLayerSettings(size_t voiceIndex, const Layer& layer)
+{
+    auto& voice = voices[voiceIndex];
+    auto& state = voiceLayers[voiceIndex];
+
+    if (layer.filterOverride)
+        voice.setFilter(layer.cutoffHz, layer.resonance, layer.type);
+    else if (state.ownFilter)
+    {
+        voice.setFilterEnabled(filterEnabled);
+        if (filterEnabled)
+            voice.setFilter(filterCutoff, filterResonance, filterType);
+    }
+    state.ownFilter = layer.filterOverride;
+
+    // Curves and velocity stay shared.
+    if (layer.ampOverride)
+    {
+        voice.setAmpEnvelope(layer.ampAttack, layer.ampDecay, layer.ampSustain, layer.ampRelease);
+        voice.setAmpEnvelopeDAH(layer.ampDelay, layer.ampHold);
+    }
+    else if (state.ownAmp)
+    {
+        voice.setAmpEnvelope(ampAttack, ampDecay, ampSustain, ampRelease);
+        voice.setAmpEnvelopeDAH(ampDelay, ampHold);
+    }
+    state.ownAmp = layer.ampOverride;
 }
 
 void Engine::setLoopMode(SampleVoice::LoopMode mode)
@@ -108,16 +159,18 @@ void Engine::setAmpEnvelope(float attackSeconds, float decaySeconds, float susta
     ampDecay = decaySeconds;
     ampSustain = sustainLevel;
     ampRelease = releaseSeconds;
-    for (int i = 0; i < polyphony(); ++i)
-        voices[static_cast<size_t>(i)].setAmpEnvelope(ampAttack, ampDecay, ampSustain, ampRelease);
+    for (size_t i = 0; i < voices.size(); ++i)
+        if (!voiceLayers[i].ownAmp)
+            voices[i].setAmpEnvelope(ampAttack, ampDecay, ampSustain, ampRelease);
 }
 
 void Engine::setAmpEnvelopeDAH(float delaySeconds, float holdSeconds)
 {
     ampDelay = delaySeconds;
     ampHold = holdSeconds;
-    for (int i = 0; i < polyphony(); ++i)
-        voices[static_cast<size_t>(i)].setAmpEnvelopeDAH(ampDelay, ampHold);
+    for (size_t i = 0; i < voices.size(); ++i)
+        if (!voiceLayers[i].ownAmp)
+            voices[i].setAmpEnvelopeDAH(ampDelay, ampHold);
 }
 
 void Engine::setAmpCurves(float attackCurve, float decayCurve, float releaseCurve)
@@ -142,8 +195,9 @@ void Engine::setFilter(float cutoffHz, float resonance, float type)
     filterCutoff = cutoffHz;
     filterResonance = resonance;
     filterType = type;
-    for (int i = 0; i < polyphony(); ++i)
-        voices[static_cast<size_t>(i)].setFilter(cutoffHz, resonance, type);
+    for (size_t i = 0; i < voices.size(); ++i)
+        if (!voiceLayers[i].ownFilter)
+            voices[i].setFilter(cutoffHz, resonance, type);
 }
 
 namespace
@@ -302,6 +356,7 @@ void Engine::setOutput(float gain, float pan)
 void Engine::configureVoice(int voiceIndex, int sampleIndex)
 {
     auto& voice = voices[static_cast<size_t>(voiceIndex)];
+    voiceLayers[static_cast<size_t>(voiceIndex)] = {};
     voice.prepare(hostSampleRate);
 
     if (sampleIndex >= 0 && sampleIndex < sampleCount() &&
@@ -464,16 +519,9 @@ void Engine::triggerLayer(const Layer& layer, int midiNote, float velocity, int 
     auto& voice = voices[static_cast<size_t>(index)];
     voice.setTuneSemitones(layer.tuneSemitones);
     voice.setPan(layer.pan);
-    // Per-layer filter overrides the track filter base for this voice.
-    if (layer.filterOverride)
-        voice.setFilter(layer.cutoffHz, layer.resonance, layer.type);
-    // Per-layer amp envelope overrides the shared DAHDSR for this voice (curves and
-    // velocity stay shared, applied by configureVoice above).
-    if (layer.ampOverride)
-    {
-        voice.setAmpEnvelope(layer.ampAttack, layer.ampDecay, layer.ampSustain, layer.ampRelease);
-        voice.setAmpEnvelopeDAH(layer.ampDelay, layer.ampHold);
-    }
+    voiceLayers[static_cast<size_t>(index)] = {static_cast<int>(&layer - layers.data()),
+                                               layer.sampleIndex};
+    applyLayerSettings(static_cast<size_t>(index), layer);
     voice.setReversed(layer.reversed); // per-layer reverse (overrides the shared flag)
     voice.setLowCut(layer.lowCutOn, layer.lowCutHz);
     voice.setHighCut(layer.highCutOn, layer.highCutHz);
@@ -617,7 +665,8 @@ void Engine::renderNextBlock(float* const* out, int numOutChannels, int startSam
     modLevelDb = levelDb;
     modPan = pan;
     modSend = send;
-    if (anyRoutes)
+    // One more pass after the last route is removed puts the voices back.
+    if (anyRoutes || voicesModulated)
     {
         for (int i = 0; i < polyphony(); ++i)
         {
@@ -625,10 +674,10 @@ void Engine::renderNextBlock(float* const* out, int numOutChannels, int startSam
             voice.setPitchModSemitones(pitchSemitones);
             // Modulate each voice around its OWN base filter, so stacked layers with
             // independent filters stay independent under the shared track LFOs.
-            if (filterEnabled)
-                voice.setFilterLfoMod(cutoffOctaves, typeOffset, resonanceOffset);
+            voice.setFilterLfoMod(cutoffOctaves, typeOffset, resonanceOffset);
         }
     }
+    voicesModulated = anyRoutes;
 
     // The output level / pan this block, including any LFO modulation.
     const float gainNow = outGain * std::pow(10.0f, modLevelDb / 20.0f);

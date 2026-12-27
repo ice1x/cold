@@ -5,6 +5,7 @@
 // and grow into "load a WAV -> hear non-silent output" as playback lands.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include "PluginProcessor.h"
@@ -2937,4 +2938,158 @@ TEST_CASE("Cold sample pool is saved with the project", "[processor][e2e][pool][
     rig.set("t0_source", 1.0f);
     rig.set("t0_poolSlot", 4.0f);
     REQUIRE_THAT(rig.hit(), WithinAbs(0.4, 0.01));
+}
+
+// ---- per-layer settings across blocks -------------------------------------------
+
+TEST_CASE("Cold per-layer filter holds across host blocks", "[processor][e2e][stack][filter]")
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int block = 512;
+    ColdAudioProcessor proc;
+    proc.setPlayConfigDetails(0, 2, sampleRate, block);
+    proc.prepareToPlay(sampleRate, block);
+    auto wav = writeSineWav(sampleRate, 48000, 4000.0);
+    REQUIRE(proc.loadSampleToLayer(0, 0, wav));
+    wav.deleteFile();
+    auto set = [&proc](const char* id, float value)
+    {
+        auto* p = proc.apvts.getParameter(id);
+        REQUIRE(p != nullptr);
+        p->setValueNotifyingHost(p->convertTo0to1(value));
+    };
+    set("t0_layerMode", 1.0f); // Stack
+    set("t0_lyr0_filterOn", 1.0f);
+    set("t0_lyr0_cutoff", 100.0f);
+
+    juce::AudioBuffer<float> buffer(2, block);
+    float lastPeak = 1.0f;
+    for (int b = 0; b < 12; ++b)
+    {
+        buffer.clear();
+        juce::MidiBuffer midi;
+        if (b == 0)
+            midi.addEvent(juce::MidiMessage::noteOn(1, 60, 1.0f), 0);
+        renderBlock(proc, buffer, midi);
+        lastPeak = buffer.getMagnitude(0, 0, block);
+    }
+    REQUIRE(lastPeak < 0.05f); // 4 kHz through a 100 Hz low-pass, block 12
+}
+
+TEST_CASE("Cold per-layer envelope holds across host blocks", "[processor][e2e][stack][layerenv]")
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int block = 512;
+    ColdAudioProcessor proc;
+    proc.setPlayConfigDetails(0, 2, sampleRate, block);
+    proc.prepareToPlay(sampleRate, block);
+    auto wav = writeConstantWav(sampleRate, 48000, 0.5f);
+    REQUIRE(proc.loadSampleToLayer(0, 0, wav));
+    wav.deleteFile();
+    auto set = [&proc](const char* id, float value)
+    {
+        auto* p = proc.apvts.getParameter(id);
+        REQUIRE(p != nullptr);
+        p->setValueNotifyingHost(p->convertTo0to1(value));
+    };
+    set("t0_layerMode", 1.0f);  // Stack
+    set("t0_ampRelease", 0.0f); // the cell itself stops at once
+    set("t0_lyr0_ampOn", 1.0f);
+    set("t0_lyr0_ampSustain", 1.0f);
+    set("t0_lyr0_ampRelease", 1.0f); // the layer rings for a second
+
+    juce::AudioBuffer<float> buffer(2, block);
+    float lastPeak = 0.0f;
+    for (int b = 0; b < 8; ++b)
+    {
+        buffer.clear();
+        juce::MidiBuffer midi;
+        if (b == 0)
+            midi.addEvent(juce::MidiMessage::noteOn(1, 60, 1.0f), 0);
+        if (b == 4)
+            midi.addEvent(juce::MidiMessage::noteOff(1, 60), 0);
+        renderBlock(proc, buffer, midi);
+        lastPeak = buffer.getMagnitude(0, 0, block);
+    }
+    REQUIRE(lastPeak > 0.2f);
+}
+
+TEST_CASE("Cold turning an LFO destination off restores the plain sound",
+          "[processor][e2e][lfo][percell]")
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int block = 2048;
+    ColdAudioProcessor proc;
+    proc.setPlayConfigDetails(0, 2, sampleRate, block);
+    proc.prepareToPlay(sampleRate, block);
+    auto wav = writeFadeInWav(sampleRate, 48000);
+    REQUIRE(proc.loadSampleToLayer(0, 0, wav));
+    wav.deleteFile();
+    auto set = [&proc](const char* id, float value)
+    {
+        auto* p = proc.apvts.getParameter(id);
+        REQUIRE(p != nullptr);
+        p->setValueNotifyingHost(p->convertTo0to1(value));
+    };
+    juce::AudioBuffer<float> buffer(2, block);
+    // The ramp's level at the end of the block tells how fast the sample was read.
+    auto hit = [&]
+    {
+        buffer.clear();
+        juce::MidiBuffer midi;
+        midi.addEvent(juce::MidiMessage::allNotesOff(1), 0);
+        midi.addEvent(juce::MidiMessage::noteOn(1, 60, 1.0f), 1);
+        renderBlock(proc, buffer, midi);
+        return buffer.getSample(0, block - 1);
+    };
+    set("t0_ampRelease", 0.0f);
+    set("polyphony", 1.0f);
+    const float plain = hit();
+    set("t0_lfo1_wave", 4.0f); // Square
+    set("t0_lfo1_dest", 2.0f); // Pitch
+    set("t0_lfo1_depth", 32.0f);
+    const float shifted = hit();
+    REQUIRE(shifted > 1.5f * plain);
+    set("t0_lfo1_dest", 0.0f); // Off
+    REQUIRE_THAT(hit(), WithinAbs(plain, 0.1f * plain));
+}
+
+TEST_CASE("Cold velocity and mod wheel cutoff hold across host blocks",
+          "[processor][e2e][velocity][filter]")
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int block = 512;
+    const bool useWheel = GENERATE(false, true);
+    INFO((useWheel ? "mod wheel" : "velocity"));
+    ColdAudioProcessor proc;
+    proc.setPlayConfigDetails(0, 2, sampleRate, block);
+    proc.prepareToPlay(sampleRate, block);
+    auto wav = writeSineWav(sampleRate, 48000, 4000.0);
+    REQUIRE(proc.loadSampleToLayer(0, 0, wav));
+    wav.deleteFile();
+    auto set = [&proc](const char* id, float value)
+    {
+        auto* p = proc.apvts.getParameter(id);
+        REQUIRE(p != nullptr);
+        p->setValueNotifyingHost(p->convertTo0to1(value));
+    };
+    set("t0_filterCutoff", 300.0f); // closed until velocity / the wheel opens it
+    set(useWheel ? "modWheelToCutoff" : "t0_velToCutoff", 6.0f);
+
+    juce::AudioBuffer<float> buffer(2, block);
+    float lastPeak = 0.0f;
+    for (int b = 0; b < 12; ++b)
+    {
+        buffer.clear();
+        juce::MidiBuffer midi;
+        if (b == 0)
+        {
+            if (useWheel)
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 1, 127), 0);
+            midi.addEvent(juce::MidiMessage::noteOn(1, 60, 1.0f), 0);
+        }
+        renderBlock(proc, buffer, midi);
+        lastPeak = buffer.getMagnitude(0, 0, block);
+    }
+    REQUIRE(lastPeak > 0.5f);
 }
