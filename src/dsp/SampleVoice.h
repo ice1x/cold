@@ -162,6 +162,14 @@ public:
     // Used to spread a stack's layers across the panorama.
     void setPan(float pan);
 
+    // Block-rate level (linear gain) and pan offset from an LFO, on top of the
+    // note's gain and setPan. 1 and 0 leave the voice unchanged.
+    void setLevelPanMod(float levelGain, float panOffset);
+
+    // Block-rate offsets of the loop points, as fractions of the sample's length.
+    // The loop never gets shorter than a few frames, whatever the offsets are.
+    void setLoopMod(float startOffset, float endOffset);
+
     // Begin a note. `velocity` in [0, 1] scales output gain (a stand-in until the
     // amp envelope lands). `rootNote` is the MIDI note of native pitch.
     void startNote(int midiNote, float velocity = 1.0f, int rootNote = 60);
@@ -188,6 +196,7 @@ public:
 private:
     [[nodiscard]] float readInterpolated(int channel, double pos) const;
     void updateStep();  // recompute step from baseStep + pitchMod + tuneMod
+    void updatePan();   // recompute the channel gains from basePan + panMod
     void applyFilter(); // push base filter + LFO / velocity / wheel offsets to the filters
 
     const float* const* sourceChannels = nullptr;
@@ -200,13 +209,18 @@ private:
     bool active = false;
     int midiNote = -1;
     float gain = 1.0f;
-    double position = 0.0; // fractional read index into the source
-    double baseStep = 1.0; // note ratio × rate correction (before pitch mod)
-    double step = 1.0;     // input frames consumed per output sample (magnitude)
-    float pitchMod = 0.0f; // pitch modulation in semitones (mod source, block-rate)
-    float tuneMod = 0.0f;  // static per-note tune in semitones (e.g. a layer's tune)
-    float bendMod = 0.0f;  // pitch-wheel bend in semitones (live, independent channel)
-    float panLeft = 1.0f;  // left/right channel gains from the pan (unity at centre)
+    double position = 0.0;     // fractional read index into the source
+    double baseStep = 1.0;     // note ratio × rate correction (before pitch mod)
+    double step = 1.0;         // input frames consumed per output sample (magnitude)
+    float pitchMod = 0.0f;     // pitch modulation in semitones (mod source, block-rate)
+    float tuneMod = 0.0f;      // static per-note tune in semitones (e.g. a layer's tune)
+    float bendMod = 0.0f;      // pitch-wheel bend in semitones (live, independent channel)
+    float basePan = 0.0f;      // setPan
+    float panMod = 0.0f;       // LFO pan offset
+    float levelMod = 1.0f;     // LFO level, linear
+    float loopStartMod = 0.0f; // LFO loop offsets, fractions of the sample
+    float loopEndMod = 0.0f;
+    float panLeft = 1.0f; // left/right channel gains from the pan (unity at centre)
     float panRight = 1.0f;
     int direction = 1;         // +1 forward, -1 reverse (ping-pong / reverse playback)
     bool playReversed = false; // start at the end and read toward the start

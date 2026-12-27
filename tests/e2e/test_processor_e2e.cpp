@@ -2665,7 +2665,7 @@ TEST_CASE("Cold LFO speed x multiplier follows the tempo", "[processor][e2e][lfo
     REQUIRE(rig.hit(0) < 0.5f);     // -1 -> back on the quiet base layer
 }
 
-TEST_CASE("Cold LFO destinations: LFO 1 has 9 targets, LFO 2 also drives LFO 1",
+TEST_CASE("Cold LFO destinations: LFO 2 also drives LFO 1, saved choices keep their index",
           "[processor][e2e][lfo][percell]")
 {
     ColdAudioProcessor proc;
@@ -2675,12 +2675,22 @@ TEST_CASE("Cold LFO destinations: LFO 1 has 9 targets, LFO 2 also drives LFO 1",
         REQUIRE(c != nullptr);
         return c->choices;
     };
-    const juce::StringArray lfo1{"Off",  "Sample", "Pitch", "Cutoff",     "Filter Type",
+    const juce::StringArray cell{"Off",  "Sample", "Pitch", "Cutoff",     "Filter Type",
                                  "Reso", "Level",  "Pan",   "Delay Send", "Reverb Send"};
+    juce::StringArray added;
+    for (int l = 1; l <= 4; ++l)
+        for (const char* what : {"Level", "Pan", "Tune"})
+            added.add("Layer " + juce::String(l) + " " + what);
+    added.addArray({"Amp Attack", "Amp Hold", "Amp Decay", "Amp Sustain", "Amp Release",
+                    "Loop Start", "Loop End"});
+
+    auto lfo1 = cell;
+    lfo1.addArray(added);
     REQUIRE(names("t0_lfo1_dest") == lfo1);
-    auto lfo2 = lfo1;
-    lfo2.add("LFO1 Speed");
-    lfo2.add("LFO1 Depth");
+    // LFO 2 keeps its two extra entries at 10 and 11, before the added ones.
+    auto lfo2 = cell;
+    lfo2.addArray({"LFO1 Speed", "LFO1 Depth"});
+    lfo2.addArray(added);
     REQUIRE(names("t7_lfo2_dest") == lfo2);
 }
 
@@ -3092,4 +3102,68 @@ TEST_CASE("Cold velocity and mod wheel cutoff hold across host blocks",
         lastPeak = buffer.getMagnitude(0, 0, block);
     }
     REQUIRE(lastPeak > 0.5f);
+}
+
+// ---- LFO -> layer / amp envelope / loop ------------------------------------------
+
+TEST_CASE("Cold LFO layer destinations change only their layer", "[processor][e2e][lfo][layers]")
+{
+    TwoLayerRig rig; // layer 1 = 0.2, layer 2 = 0.8
+    rig.set("t0_layerMode", 1.0f);
+    REQUIRE_THAT(rig.hit(0), WithinAbs(1.0f, 0.03f));
+    const int lfo = GENERATE(1, 2);
+    INFO("LFO " << lfo);
+    const auto id = [lfo](const char* name) { return "t0_lfo" + juce::String(lfo) + "_" + name; };
+    auto* dest = dynamic_cast<juce::AudioParameterChoice*>(rig.proc.apvts.getParameter(id("dest")));
+    REQUIRE(dest != nullptr);
+    const int layer2Level = dest->choices.indexOf("Layer 2 Level");
+    REQUIRE(layer2Level > 0);
+    rig.set(id("wave"), 4.0f); // Square
+    rig.set(id("dest"), static_cast<float>(layer2Level));
+    rig.set(id("depth"), -64.0f); // -24 dB on 0.8
+    rig.idle(1);
+    REQUIRE_THAT(rig.hit(0), WithinAbs(0.25f, 0.03f));
+    REQUIRE_THAT(rig.hit(1), WithinAbs(0.2f, 0.02f)); // the other cell is untouched
+}
+
+TEST_CASE("Cold LFO amp destination moves as far as the knob", "[processor][e2e][lfo][envelope]")
+{
+    // Depth 32/64 on an attack of 0 equals the attack knob at half travel.
+    constexpr double sampleRate = 48000.0;
+    constexpr int block = 4800;
+    auto levelMidway = [&](bool viaLfo)
+    {
+        ColdAudioProcessor proc;
+        proc.setPlayConfigDetails(0, 2, sampleRate, block);
+        proc.prepareToPlay(sampleRate, block);
+        auto wav = writeConstantWav(sampleRate, 48000, 0.5f);
+        REQUIRE(proc.loadSampleToLayer(0, 0, wav));
+        wav.deleteFile();
+        auto set = [&proc](const char* id, float value)
+        {
+            auto* p = proc.apvts.getParameter(id);
+            REQUIRE(p != nullptr);
+            p->setValueNotifyingHost(p->convertTo0to1(value));
+        };
+        auto* attack = proc.apvts.getParameter("t0_ampAttack");
+        attack->setValueNotifyingHost(viaLfo ? 0.0f : 0.5f);
+        if (viaLfo)
+        {
+            auto* dest =
+                dynamic_cast<juce::AudioParameterChoice*>(proc.apvts.getParameter("t0_lfo1_dest"));
+            set("t0_lfo1_wave", 4.0f);
+            set("t0_lfo1_dest", static_cast<float>(dest->choices.indexOf("Amp Attack")));
+            set("t0_lfo1_depth", 32.0f);
+        }
+        juce::AudioBuffer<float> buffer(2, block);
+        buffer.clear();
+        juce::MidiBuffer midi;
+        midi.addEvent(juce::MidiMessage::noteOn(1, 60, 1.0f), 0);
+        renderBlock(proc, buffer, midi);
+        return buffer.getSample(0, block - 1);
+    };
+    const float knob = levelMidway(false);
+    REQUIRE(knob > 0.1f);
+    REQUIRE(knob < 0.4f);
+    REQUIRE_THAT(levelMidway(true), WithinAbs(knob, 0.01f));
 }

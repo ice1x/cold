@@ -135,6 +135,10 @@ public:
     // DAHDSR stages, per-segment curves and velocity sensitivity.
     void setAmpEnvelope(float attackSeconds, float decaySeconds, float sustainLevel,
                         float releaseSeconds);
+    // Travel of the envelope time knobs: 0 .. kMaxStageSeconds with kMidStageSeconds
+    // at half travel. An LFO on an amp time moves it along this travel.
+    static constexpr float kMaxStageSeconds = 5.0f;
+    static constexpr float kMidStageSeconds = 0.2f;
     void setAmpEnvelopeDAH(float delaySeconds, float holdSeconds);
     void setAmpCurves(float attackCurve, float decayCurve, float releaseCurve);
     void setAmpVelocity(float sensitivity);
@@ -225,7 +229,10 @@ public:
     // Modulation routes of LFO `index`. Destinations include the filter morph type.
     // Modulation is applied block-rate to the per-voice filters / pitch; sample
     // select is read at each note. clearModRoutes() clears both LFOs.
-    void addModRoute(int index, ModDestination destination, float amount);
+    // `layer` picks the layer of the Layer* destinations: its number is its index in
+    // the sample list (0 .. kModLayers - 1).
+    static constexpr int kModLayers = 4;
+    void addModRoute(int index, ModDestination destination, float amount, int layer = 0);
     void addModRoute(ModDestination destination, float amount)
     {
         addModRoute(0, destination, amount);
@@ -266,6 +273,8 @@ private:
                       int rootNote); // fire one layer on its own voice
     // Apply a layer's own filter / amp envelope to a voice, or the track's shared
     // ones where the layer has none, and record which of the two the voice uses.
+    void applyAmpEnvelope(size_t voiceIndex); // the voice's envelope + LFO offsets
+    void readAmpModulation();                 // LFO -> amp envelope at a note's start
     void applyLayerSettings(size_t voiceIndex, const Layer& layer);
     void refreshLayerVoices(); // push edited layer settings to the sounding voices
     void triggerRoundRobin(int midiNote, float velocity, int rootNote); // RoundRobin note-on
@@ -279,12 +288,22 @@ private:
     // Which layer a voice plays and which shared settings that layer replaces. The
     // shared setters skip the replaced ones, so a layer keeps its own filter and
     // envelope for the whole note.
+    struct AmpShape
+    {
+        float delay = 0.0f;
+        float attack = 0.0f;
+        float hold = 0.0f;
+        float decay = 0.0f;
+        float sustain = 1.0f;
+        float release = 0.0f;
+    };
     struct VoiceLayer
     {
         int position = -1; // in `layers`; -1 = not a layer voice
         int sampleIndex = -1;
         bool ownFilter = false;
         bool ownAmp = false;
+        AmpShape amp{}; // the layer's envelope when ownAmp
     };
     std::vector<VoiceLayer> voiceLayers;
 
@@ -351,7 +370,8 @@ private:
 
     std::array<Lfo, kNumLfos> lfos;
     std::array<ModMatrix, kNumLfos> modMatrices;
-    bool voicesModulated = false; // the last block left LFO offsets on the voices
+    std::array<float, 5> ampMod{}; // LFO offsets: attack, hold, decay, sustain, release
+    bool voicesModulated = false;  // the last block left LFO offsets on the voices
 
     BitCrusher bitCrusher;                      // per-track lo-fi, applied first in the FX chain
     Saturator saturator;                        // per-track drive, applied pre-compressor

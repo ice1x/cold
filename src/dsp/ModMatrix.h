@@ -28,7 +28,17 @@ enum class ModDestination
     DelaySend,    // amount is added to the track's delay send (0..1)
     ReverbSend,   // amount is added to the track's reverb send (0..1)
     LfoSpeed,     // (LFO 2 only) octaves on LFO 1's rate
-    LfoDepth      // (LFO 2 only) added to LFO 1's depth scale (1 = unchanged)
+    LfoDepth,     // (LFO 2 only) added to LFO 1's depth scale (1 = unchanged)
+    LayerLevel,   // route index = layer; amount is in dB on that layer
+    LayerPan,     // route index = layer; amount is added to the layer's pan (-1..1)
+    LayerTune,    // route index = layer; amount is in semitones on that layer
+    AmpAttack,    // amp envelope times: amount is in knob travel (1 = the full range)
+    AmpHold,
+    AmpDecay,
+    AmpSustain, // amount is added to the sustain level (0..1)
+    AmpRelease,
+    LoopStart, // amount is a fraction of the sample's length
+    LoopEnd
 };
 
 class ModMatrix
@@ -36,8 +46,9 @@ class ModMatrix
 public:
     struct Route
     {
-        ModDestination destination;
-        float amount; // signed depth for this route
+        ModDestination destination = ModDestination::FilterCutoff;
+        float amount = 0.0f; // signed depth for this route
+        int index = 0;       // which layer, for the Layer* destinations
     };
 
     // Modulated values for one source reading. cutoffHz/type feed the filter;
@@ -61,14 +72,15 @@ public:
         float typeOffset;
     };
 
-    void addRoute(ModDestination destination, float amount);
+    void addRoute(ModDestination destination, float amount, int index = 0);
     void clearRoutes();
     [[nodiscard]] bool hasRoutes() const noexcept { return !routes.empty(); }
 
     [[nodiscard]] FilterMod filterMod(float sourceValue) const;
 
-    // Sum of every route to `destination`, scaled by `sourceValue` (0 if none).
-    [[nodiscard]] float sum(ModDestination destination, float sourceValue) const;
+    // Sum of every route to `destination` (and layer `index`), scaled by
+    // `sourceValue` (0 if none).
+    [[nodiscard]] float sum(ModDestination destination, float sourceValue, int index = 0) const;
 
     // Transform the base parameters by every route, given `sourceValue` (typically
     // an LFO or envelope output). cutoff is exponential (octaves) and kept
