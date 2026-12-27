@@ -6,6 +6,11 @@
 namespace cold::dsp
 {
 
+namespace
+{
+constexpr int kMinModulatedLoop = 64; // frames
+} // namespace
+
 double SampleVoice::noteToRatio(int midiNote, int rootNote)
 {
     return std::pow(2.0, static_cast<double>(midiNote - rootNote) / 12.0);
@@ -136,9 +141,28 @@ float nextBipolar(unsigned int& state)
 
 void SampleVoice::setPan(float pan)
 {
+    basePan = pan;
+    updatePan();
+}
+
+void SampleVoice::setLevelPanMod(float levelGain, float panOffset)
+{
+    levelMod = levelGain;
+    panMod = panOffset;
+    updatePan();
+}
+
+void SampleVoice::setLoopMod(float startOffset, float endOffset)
+{
+    loopStartMod = startOffset;
+    loopEndMod = endOffset;
+}
+
+void SampleVoice::updatePan()
+{
     // Linear balance law: centre leaves both channels at unity; panning attenuates
     // only the opposite channel, reaching silence at a hard side.
-    const float p = std::clamp(pan, -1.0f, 1.0f);
+    const float p = std::clamp(basePan + panMod, -1.0f, 1.0f);
     panLeft = p > 0.0f ? 1.0f - p : 1.0f;
     panRight = p < 0.0f ? 1.0f + p : 1.0f;
 }
@@ -360,8 +384,41 @@ void SampleVoice::renderNextBlock(float* const* out, int numOutChannels, int sta
     if (!active)
         return;
 
-    const double loopLen = static_cast<double>(loopEndFrame - loopStartFrame);
+    // The loop for this block: the loop points plus any LFO offset.
+    int loopFrom = loopStartFrame;
+    int loopTo = loopEndFrame;
+    if (loopStartMod != 0.0f || loopEndMod != 0.0f)
+    {
+        const auto shifted = [this](int frame, float offset)
+        {
+            const auto delta = std::lround(offset * static_cast<float>(sourceNumFrames));
+            return std::clamp(frame + static_cast<int>(delta), 0, sourceNumFrames);
+        };
+        const int shortest = std::min(kMinModulatedLoop, sourceNumFrames);
+        loopFrom = std::min(shifted(loopStartFrame, loopStartMod), sourceNumFrames - shortest);
+        loopTo = std::max(shifted(loopEndFrame, loopEndMod), loopFrom + shortest);
+    }
+    const double loopLen = static_cast<double>(loopTo - loopFrom);
     const bool looping = mode != LoopMode::OneShot && loopLen > 0.0;
+
+    // Ping-pong turns at the last frame at the latest: a position at the sample's end
+    // would stop the voice.
+    const auto turnFrom = static_cast<double>(loopFrom);
+    const auto turnTo = static_cast<double>(std::min(loopTo, sourceNumFrames - 1));
+
+    // The loop can move away from under a playing voice: bring the position back in
+    // one step (the per-sample wrap below would take one pass per loop length).
+    if (looping && mode == LoopMode::PingPong)
+    {
+        if (direction > 0)
+            position = std::min(position, std::max(turnFrom, turnTo));
+        else
+            position = std::max(position, turnFrom);
+    }
+    else if (looping && direction > 0 && position > static_cast<double>(loopTo))
+        position = loopFrom + std::fmod(position - static_cast<double>(loopFrom), loopLen);
+    else if (looping && direction < 0 && position < static_cast<double>(loopFrom))
+        position = loopTo - std::fmod(static_cast<double>(loopTo) - position, loopLen);
 
     for (int n = 0; n < numSamples; ++n)
     {
@@ -372,7 +429,7 @@ void SampleVoice::renderNextBlock(float* const* out, int numOutChannels, int sta
         }
 
         const float envGain = ampEnv.getNextSample();
-        const float voiceGain = gain * envGain;
+        const float voiceGain = gain * levelMod * envGain;
 
         // Per-sample mod envelope steers this voice's filter, composed additively
         // with the block-rate LFO mod — both are relative deltas around the base.
@@ -445,29 +502,31 @@ void SampleVoice::renderNextBlock(float* const* out, int numOutChannels, int sta
         if (mode == LoopMode::Forward)
         {
             // Wrap forward; a while-loop covers steps larger than the loop length.
-            while (position >= static_cast<double>(loopEndFrame))
+            while (position >= static_cast<double>(loopTo))
                 position -= loopLen;
             // Reverse playback wraps at the bottom so a looped voice keeps cycling.
             // Guarded to the reverse direction so the forward lead-in (position below
             // loopStart before the first wrap) is not disturbed.
-            while (direction < 0 && position < static_cast<double>(loopStartFrame))
+            while (direction < 0 && position < static_cast<double>(loopFrom))
                 position += loopLen;
         }
-        else // PingPong: reflect off each boundary, flipping direction.
+        else if (turnTo <= turnFrom)
+            position = turnFrom; // a one-frame loop has nowhere to turn
+        else                     // PingPong: reflect off each boundary, flipping direction.
         {
             bool bounced = true;
             while (bounced)
             {
                 bounced = false;
-                if (direction > 0 && position > static_cast<double>(loopEndFrame))
+                if (direction > 0 && position > turnTo)
                 {
-                    position = 2.0 * static_cast<double>(loopEndFrame) - position;
+                    position = 2.0 * turnTo - position;
                     direction = -1;
                     bounced = true;
                 }
-                else if (direction < 0 && position < static_cast<double>(loopStartFrame))
+                else if (direction < 0 && position < turnFrom)
                 {
-                    position = 2.0 * static_cast<double>(loopStartFrame) - position;
+                    position = 2.0 * turnFrom - position;
                     direction = 1;
                     bounced = true;
                 }

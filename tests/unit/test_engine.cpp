@@ -1390,3 +1390,161 @@ TEST_CASE("Engine layer overrides survive the shared setters and follow layer ed
     render(engine, 512);
     REQUIRE(engine.activeVoiceCount() == 1);
 }
+
+// ---- LFO -> layer, amp envelope and loop destinations ------------------------------
+
+namespace
+{
+// Two sustained layers of level 0.5 (samples 0 and 1), LFO 1 held at +1.
+Engine makeTwoLayerEngine(const SourceSample& s)
+{
+    Engine e;
+    e.prepare(48000.0);
+    e.setPolyphony(4);
+    const Engine::SampleRef ref{s.data(), s.numChannels(), s.numFrames(), 48000.0};
+    e.setSampleList({ref, ref});
+    e.setLayerMode(Engine::LayerMode::Stack);
+    Engine::Layer a;
+    Engine::Layer b;
+    b.sampleIndex = 1;
+    e.setLayers({a, b});
+    e.setLfo(0, cold::dsp::LfoShape::Square, 0.01f, 1.0f);
+    return e;
+}
+} // namespace
+
+TEST_CASE("Engine LFO modulates one layer's level and pan", "[engine][dsp][unit][lfodest]")
+{
+    auto s = makeConstant(4096, 0.5f);
+    SECTION("level: only the chosen layer changes")
+    {
+        auto e = makeTwoLayerEngine(s);
+        e.addModRoute(0, cold::dsp::ModDestination::LayerLevel, -6.0206f, 1);
+        e.noteOn(kRootNote, 1.0f, kRootNote);
+        REQUIRE_THAT(render(e, 32)[16], WithinAbs(0.75f, 1e-3)); // 0.5 + 0.25
+        e.clearModRoutes();
+        REQUIRE_THAT(render(e, 32)[16], WithinAbs(1.0f, 1e-3)); // back to the plain mix
+    }
+    SECTION("pan: only the chosen layer moves")
+    {
+        auto e = makeTwoLayerEngine(s);
+        e.addModRoute(0, cold::dsp::ModDestination::LayerPan, 1.0f, 0);
+        e.noteOn(kRootNote, 1.0f, kRootNote);
+        auto out = renderStereo(e, 32);
+        REQUIRE_THAT(out[0][16], WithinAbs(0.5f, 1e-3)); // layer 2 only
+        REQUIRE_THAT(out[1][16], WithinAbs(1.0f, 1e-3));
+    }
+    SECTION("a layer that is not in the cell is ignored")
+    {
+        auto e = makeTwoLayerEngine(s);
+        e.addModRoute(0, cold::dsp::ModDestination::LayerLevel, -60.0f, 3);
+        e.noteOn(kRootNote, 1.0f, kRootNote);
+        REQUIRE_THAT(render(e, 32)[16], WithinAbs(1.0f, 1e-3));
+    }
+}
+
+TEST_CASE("Engine LFO modulates one layer's tune", "[engine][dsp][unit][lfodest]")
+{
+    // A rising ramp: the output is the sum of both read positions.
+    SourceSample s = makeConstant(4096);
+    for (size_t i = 0; i < s.channels[0].size(); ++i)
+        s.channels[0][i] = static_cast<float>(i) / 4096.0f;
+    auto e = makeTwoLayerEngine(s);
+    e.addModRoute(0, cold::dsp::ModDestination::LayerTune, 12.0f, 1);
+    e.noteOn(kRootNote, 1.0f, kRootNote);
+    const auto out = render(e, 101);
+    REQUIRE_THAT(out[100] * 4096.0f, WithinAbs(300.0f, 0.5f)); // 100 + 200 frames
+}
+
+TEST_CASE("Engine LFO modulates the amp envelope", "[engine][dsp][unit][lfodest]")
+{
+    auto s = makeConstant(48000);
+    auto e = makeEngine(s, 1);
+    e.prepare(48000.0);
+    e.setLfo(0, cold::dsp::LfoShape::Square, 0.01f, 1.0f);
+    e.setLfoTrigMode(0, cold::dsp::LfoTrigMode::Trig);
+
+    SECTION("attack is lengthened from the first sample of the note")
+    {
+        e.addModRoute(0, cold::dsp::ModDestination::AmpAttack, 0.5f); // 0 -> mid travel, 0.2 s
+        e.noteOn(kRootNote, 1.0f, kRootNote);
+        const auto out = render(e, 9600);
+        REQUIRE_THAT(out[4800], WithinAbs(0.5f, 0.02f));
+        REQUIRE(out[9599] > 0.98f);
+    }
+    SECTION("sustain moves a held note")
+    {
+        e.addModRoute(0, cold::dsp::ModDestination::AmpSustain, -0.75f);
+        e.noteOn(kRootNote, 1.0f, kRootNote);
+        REQUIRE_THAT(render(e, 64)[32], WithinAbs(0.25f, 1e-3));
+    }
+    SECTION("release survives the per-block shared setter")
+    {
+        e.addModRoute(0, cold::dsp::ModDestination::AmpRelease, 0.5f);
+        e.noteOn(kRootNote, 1.0f, kRootNote);
+        for (int b = 0; b < 3; ++b)
+        {
+            e.setAmpEnvelope(0.0f, 0.0f, 1.0f, 0.0f);
+            render(e, 64);
+        }
+        e.setAmpEnvelope(0.0f, 0.0f, 1.0f, 0.0f);
+        e.noteOff(kRootNote);
+        REQUIRE_THAT(render(e, 4801)[4800], WithinAbs(0.5f, 0.02f));
+    }
+    SECTION("decay and hold")
+    {
+        e.setAmpEnvelope(0.0f, 0.0f, 0.0f, 0.0f);
+        e.addModRoute(0, cold::dsp::ModDestination::AmpHold, 0.5f);
+        e.addModRoute(0, cold::dsp::ModDestination::AmpDecay, 0.5f);
+        e.noteOn(kRootNote, 1.0f, kRootNote);
+        const auto out = render(e, 24000);
+        REQUIRE_THAT(out[9000], WithinAbs(1.0f, 1e-3));   // 0.2 s hold
+        REQUIRE_THAT(out[14400], WithinAbs(0.5f, 0.02f)); // half way down a 0.2 s decay
+        REQUIRE(out[23000] < 0.01f);
+    }
+}
+
+TEST_CASE("Engine LFO modulates the loop points", "[engine][dsp][unit][lfodest]")
+{
+    // The sample value is its own frame number.
+    SourceSample s = makeConstant(1000);
+    for (size_t i = 0; i < s.channels[0].size(); ++i)
+        s.channels[0][i] = static_cast<float>(i) / 1000.0f;
+    for (const auto mode : {SampleVoice::LoopMode::Forward, SampleVoice::LoopMode::PingPong})
+    {
+        INFO("mode " << static_cast<int>(mode));
+        auto e = makeEngine(s, 1);
+        e.setLoopMode(mode);
+        e.setLfo(0, cold::dsp::LfoShape::Square, 0.01f, 1.0f);
+        e.addModRoute(0, cold::dsp::ModDestination::LoopStart, 0.4f);
+        e.addModRoute(0, cold::dsp::ModDestination::LoopEnd, -0.4f);
+        e.noteOn(kRootNote, 1.0f, kRootNote);
+        render(e, 700); // past the lead-in
+        const auto out = render(e, 1000);
+        const auto [lo, hi] = std::minmax_element(out.begin(), out.end());
+        REQUIRE_THAT(*lo, WithinAbs(0.4f, 0.003f));
+        REQUIRE_THAT(*hi, WithinAbs(0.6f, 0.003f));
+    }
+}
+
+TEST_CASE("Engine loop modulation keeps a playable loop at the extremes",
+          "[engine][dsp][unit][lfodest]")
+{
+    auto s = makeConstant(1000, 0.5f);
+    for (const auto mode : {SampleVoice::LoopMode::Forward, SampleVoice::LoopMode::PingPong})
+        for (const bool reversed : {false, true})
+        {
+            INFO("mode " << static_cast<int>(mode) << " reversed " << reversed);
+            auto e = makeEngine(s, 1);
+            e.setLoopMode(mode);
+            e.setReverse(reversed);
+            e.setLfo(0, cold::dsp::LfoShape::Square, 0.01f, 1.0f);
+            e.noteOn(kRootNote, 1.0f, kRootNote);
+            render(e, 900);
+            e.addModRoute(0, cold::dsp::ModDestination::LoopStart, 1.0f); // start past the end
+            e.addModRoute(0, cold::dsp::ModDestination::LoopEnd, -1.0f);  // end before the start
+            render(e, 5000);
+            REQUIRE(e.activeVoiceCount() == 1);
+            REQUIRE_THAT(render(e, 64)[63], WithinAbs(0.5f, 1e-3));
+        }
+}

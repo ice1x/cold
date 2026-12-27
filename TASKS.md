@@ -191,6 +191,7 @@ Goals:
 ## M17 — Modulation polish (quality pass after M16)
 
 - [x] 000109 — **Hermite interpolation** in `dsp/SampleVoice` (4-point 3rd-order, linear fallback at edges) — less aliasing on repitch
+- [x] 000110 — **LFO → layer / amp envelope / loop**: per-layer level, pan and tune, amp attack / hold / decay / sustain / release, loop start / end as LFO destinations
 
 ## Backlog (later; assign IDs when scheduled)
 

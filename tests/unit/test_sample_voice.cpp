@@ -972,3 +972,20 @@ TEST_CASE("SampleVoice LFO resonance offset emphasises the cutoff",
     };
     REQUIRE(play(4.0f) > play(0.0f) * 2.0f);
 }
+
+TEST_CASE("SampleVoice ping-pong over the whole sample keeps playing",
+          "[samplevoice][dsp][unit][loop]")
+{
+    auto ramp = makeRamp(100);
+    SampleVoice voice;
+    voice.prepare(44100.0);
+    voice.setSample(ramp.data(), ramp.numChannels(), ramp.numFrames(), 44100.0);
+    voice.setLoopMode(SampleVoice::LoopMode::PingPong); // default loop: the whole sample
+    for (const int note : {kRootNote, kRootNote + 7})
+    {
+        INFO("note " << note);
+        voice.startNote(note, 1.0f, kRootNote);
+        render(voice, 1000);
+        REQUIRE(voice.isActive());
+    }
+}

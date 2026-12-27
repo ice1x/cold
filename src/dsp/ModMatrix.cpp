@@ -6,9 +6,9 @@
 namespace cold::dsp
 {
 
-void ModMatrix::addRoute(ModDestination destination, float amount)
+void ModMatrix::addRoute(ModDestination destination, float amount, int index)
 {
-    routes.push_back({destination, amount});
+    routes.push_back({destination, amount, index});
 }
 
 void ModMatrix::clearRoutes()
@@ -30,11 +30,11 @@ ModMatrix::FilterMod ModMatrix::filterMod(float sourceValue) const
     return {cutoffOctaves, typeOffset};
 }
 
-float ModMatrix::sum(ModDestination destination, float sourceValue) const
+float ModMatrix::sum(ModDestination destination, float sourceValue, int index) const
 {
     float total = 0.0f;
     for (const auto& route : routes)
-        if (route.destination == destination)
+        if (route.destination == destination && route.index == index)
             total += route.amount * sourceValue;
     return total;
 }
@@ -70,6 +70,16 @@ ModMatrix::ModValues ModMatrix::apply(float baseCutoffHz, float baseType, float 
         case ModDestination::ReverbSend:
         case ModDestination::LfoSpeed:
         case ModDestination::LfoDepth:
+        case ModDestination::LayerLevel:
+        case ModDestination::LayerPan:
+        case ModDestination::LayerTune:
+        case ModDestination::AmpAttack:
+        case ModDestination::AmpHold:
+        case ModDestination::AmpDecay:
+        case ModDestination::AmpSustain:
+        case ModDestination::AmpRelease:
+        case ModDestination::LoopStart:
+        case ModDestination::LoopEnd:
             break; // read by the engine through sum()
         }
     }

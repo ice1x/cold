@@ -137,25 +137,61 @@ juce::StringArray lfoMultChoices()
 // What an LFO modulates (DEST) and the amount its full depth (DEP 64) reaches.
 struct LfoDestination
 {
-    const char* name;
-    dsp::ModDestination destination;
-    float fullScale;
+    const char* name = "";
+    dsp::ModDestination destination = dsp::ModDestination::SampleSelect;
+    float fullScale = 0.0f;
+    int layer = 0; // for the Layer* destinations
 };
-constexpr std::array<LfoDestination, 11> kLfoDestinations{{
-    {"Sample", dsp::ModDestination::SampleSelect, 8.0f},    // slots
-    {"Pitch", dsp::ModDestination::Pitch, 24.0f},           // semitones
-    {"Cutoff", dsp::ModDestination::FilterCutoff, 4.0f},    // octaves
-    {"Filter Type", dsp::ModDestination::FilterType, 1.0f}, // morph offset
-    {"Reso", dsp::ModDestination::Resonance, 4.0f},         // Q
-    {"Level", dsp::ModDestination::Level, 24.0f},           // dB
-    {"Pan", dsp::ModDestination::Pan, 1.0f},                // full left / right
-    {"Delay Send", dsp::ModDestination::DelaySend, 1.0f},   // send gain
-    {"Reverb Send", dsp::ModDestination::ReverbSend, 1.0f}, // send gain
-    {"LFO1 Speed", dsp::ModDestination::LfoSpeed, 2.0f},    // octaves of LFO 1 rate
-    {"LFO1 Depth", dsp::ModDestination::LfoDepth, 1.0f}     // added to LFO 1 depth
-}};
-// LFO 1 offers every destination except the last two, which modulate LFO 1 itself.
-constexpr size_t kLfo1DestCount = kLfoDestinations.size() - 2;
+// Saved projects store the index of the choice, so new entries go at the end.
+constexpr std::array<LfoDestination, 30> kLfoDestinations{
+    {{"Sample", dsp::ModDestination::SampleSelect, 8.0f},          // slots
+     {"Pitch", dsp::ModDestination::Pitch, 24.0f},                 // semitones
+     {"Cutoff", dsp::ModDestination::FilterCutoff, 4.0f},          // octaves
+     {"Filter Type", dsp::ModDestination::FilterType, 1.0f},       // morph offset
+     {"Reso", dsp::ModDestination::Resonance, 4.0f},               // Q
+     {"Level", dsp::ModDestination::Level, 24.0f},                 // dB
+     {"Pan", dsp::ModDestination::Pan, 1.0f},                      // full left / right
+     {"Delay Send", dsp::ModDestination::DelaySend, 1.0f},         // send gain
+     {"Reverb Send", dsp::ModDestination::ReverbSend, 1.0f},       // send gain
+     {"LFO1 Speed", dsp::ModDestination::LfoSpeed, 2.0f},          // octaves of LFO 1 rate
+     {"LFO1 Depth", dsp::ModDestination::LfoDepth, 1.0f},          // added to LFO 1 depth
+     {"Layer 1 Level", dsp::ModDestination::LayerLevel, 24.0f, 0}, // dB
+     {"Layer 1 Pan", dsp::ModDestination::LayerPan, 1.0f, 0},
+     {"Layer 1 Tune", dsp::ModDestination::LayerTune, 24.0f, 0},   // semitones
+     {"Layer 2 Level", dsp::ModDestination::LayerLevel, 24.0f, 1}, // dB
+     {"Layer 2 Pan", dsp::ModDestination::LayerPan, 1.0f, 1},
+     {"Layer 2 Tune", dsp::ModDestination::LayerTune, 24.0f, 1},   // semitones
+     {"Layer 3 Level", dsp::ModDestination::LayerLevel, 24.0f, 2}, // dB
+     {"Layer 3 Pan", dsp::ModDestination::LayerPan, 1.0f, 2},
+     {"Layer 3 Tune", dsp::ModDestination::LayerTune, 24.0f, 2},   // semitones
+     {"Layer 4 Level", dsp::ModDestination::LayerLevel, 24.0f, 3}, // dB
+     {"Layer 4 Pan", dsp::ModDestination::LayerPan, 1.0f, 3},
+     {"Layer 4 Tune", dsp::ModDestination::LayerTune, 24.0f, 3}, // semitones
+     {"Amp Attack", dsp::ModDestination::AmpAttack, 1.0f},       // full knob travel
+     {"Amp Hold", dsp::ModDestination::AmpHold, 1.0f},           // full knob travel
+     {"Amp Decay", dsp::ModDestination::AmpDecay, 1.0f},         // full knob travel
+     {"Amp Sustain", dsp::ModDestination::AmpSustain, 1.0f},     // full knob travel
+     {"Amp Release", dsp::ModDestination::AmpRelease, 1.0f},     // full knob travel
+     {"Loop Start", dsp::ModDestination::LoopStart, 1.0f},       // whole sample
+     {"Loop End", dsp::ModDestination::LoopEnd, 1.0f}}};
+static_assert(ColdAudioProcessor::kNumLayers == dsp::Engine::kModLayers);
+
+// LFO 1 offers every destination except the ones that modulate LFO 1 itself.
+bool lfoOffers(int lfo, const LfoDestination& d)
+{
+    return lfo != 0 || (d.destination != dsp::ModDestination::LfoSpeed &&
+                        d.destination != dsp::ModDestination::LfoDepth);
+}
+
+// The destination behind choice `choice` of LFO `lfo`'s list; nullptr for Off.
+const LfoDestination* lfoDestination(int lfo, int choice)
+{
+    int n = 0;
+    for (const auto& d : kLfoDestinations)
+        if (lfoOffers(lfo, d) && ++n == choice)
+            return &d;
+    return nullptr;
+}
 constexpr float kLfoDepthScale = 64.0f; // DEP is -64..63
 
 // Per-cell LFO parameter base ids, e.g. lfoParamBase(0, "wave") -> "lfo1_wave".
@@ -168,7 +204,7 @@ juce::String lfoParamBase(int lfo, const char* name)
 juce::NormalisableRange<float> timeRange(float maxSeconds)
 {
     juce::NormalisableRange<float> range(0.0f, maxSeconds, 0.0001f);
-    range.setSkewForCentre(0.2f);
+    range.setSkewForCentre(dsp::Engine::kMidStageSeconds);
     return range;
 }
 
@@ -474,9 +510,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout ColdAudioProcessor::createPa
                 juce::ParameterID{id("fade"), 1}, lp + "Fade",
                 juce::NormalisableRange<float>(-64.0f, 63.0f, 1.0f), 0.0f));
             juce::StringArray dests{"Off"};
-            const size_t destCount = l == 0 ? kLfo1DestCount : kLfoDestinations.size();
-            for (size_t d = 0; d < destCount; ++d)
-                dests.add(kLfoDestinations[d].name);
+            for (const auto& d : kLfoDestinations)
+                if (lfoOffers(l, d))
+                    dests.add(d.name);
             layout.add(std::make_unique<AudioParameterChoice>(juce::ParameterID{id("dest"), 1},
                                                               lp + "Destination", dests, 0));
             layout.add(std::make_unique<AudioParameterFloat>(
@@ -869,14 +905,13 @@ void ColdAudioProcessor::applySharedParamsToTrack(int track, bool polyChanged)
             e.setLfoCustomShape(l, steps.data(), kNumCustomSteps);
         }
 
-        const int dest = static_cast<int>(lp.dest[tt]->load()); // 0 = Off
+        const auto* d = lfoDestination(l, static_cast<int>(lp.dest[tt]->load()));
         const float depth = lp.depth[tt]->load() / kLfoDepthScale;
-        if (dest >= 1 && dest <= static_cast<int>(kLfoDestinations.size()) &&
-            std::abs(depth) > 1.0e-4f)
+        if (d != nullptr && std::abs(depth) > 1.0e-4f)
         {
-            const auto& d = kLfoDestinations[static_cast<size_t>(dest - 1)];
-            const bool poolSample = poolMode && d.destination == dsp::ModDestination::SampleSelect;
-            e.addModRoute(l, d.destination, depth * (poolSample ? kLfoDepthScale : d.fullScale));
+            const bool poolSample = poolMode && d->destination == dsp::ModDestination::SampleSelect;
+            e.addModRoute(l, d->destination, depth * (poolSample ? kLfoDepthScale : d->fullScale),
+                          d->layer);
         }
     }
 
@@ -1028,12 +1063,10 @@ void ColdAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
         for (int l = 0; l < kNumCellLfos && !anySend; ++l)
         {
             const auto& lp = cellLfoParams[static_cast<size_t>(l)];
-            const int dest = static_cast<int>(lp.dest[tt]->load());
-            const bool sendDest = dest >= 1 && dest <= static_cast<int>(kLfoDestinations.size()) &&
-                                  (kLfoDestinations[static_cast<size_t>(dest - 1)].destination ==
-                                       dsp::ModDestination::DelaySend ||
-                                   kLfoDestinations[static_cast<size_t>(dest - 1)].destination ==
-                                       dsp::ModDestination::ReverbSend);
+            const auto* d = lfoDestination(l, static_cast<int>(lp.dest[tt]->load()));
+            const bool sendDest =
+                d != nullptr && (d->destination == dsp::ModDestination::DelaySend ||
+                                 d->destination == dsp::ModDestination::ReverbSend);
             if (sendDest && std::abs(lp.depth[tt]->load()) > 1.0e-4f)
                 anySend = true;
         }
@@ -1680,7 +1713,7 @@ void migrateLegacyLfo(juce::ValueTree& params)
         for (int l = 0; l < kNumCellLfos && l < static_cast<int>(routes.size()); ++l)
         {
             const auto& r = routes[static_cast<size_t>(l)];
-            const float fullScale = kLfoDestinations[static_cast<size_t>(r.dest - 1)].fullScale;
+            const float fullScale = lfoDestination(l, r.dest)->fullScale;
             auto id = [&](const char* name) { return trackParamId(t, lfoParamBase(l, name)); };
             set(id("wave"), wave);
             set(id("mode"), mode);

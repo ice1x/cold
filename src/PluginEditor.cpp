@@ -1038,7 +1038,8 @@ public:
     // Drawer / cell-bar control cell size: compact so a tab never needs more than
     // two rows and the editor fits on one screen.
     static constexpr int kCellW = 72;
-    static constexpr int kComboW = 96; // combos need room for "Channel" / "One-Shot"
+    static constexpr int kWideComboW = 136; // fits the LFO destination names
+    static constexpr int kComboW = 96;      // combos need room for "Channel" / "One-Shot"
     static constexpr int kCellH = 64;
 
     // A cell's width: wider for a combo box, so its choice is not cut off.
@@ -1046,7 +1047,7 @@ public:
     {
         if (auto* lc = dynamic_cast<LabeledControl*>(cell))
             if (dynamic_cast<juce::ComboBox*>(&lc->inner()) != nullptr)
-                return kComboW;
+                return lc->inner().getComponentID().endsWith("_dest") ? kWideComboW : kComboW;
         return kCellW;
     }
 
@@ -1272,6 +1273,46 @@ private:
         return ptr;
     }
 
+    // The LFO destination list: the layer, amp envelope and loop entries sit in
+    // submenus. The items keep the order and IDs of the parameter's choices.
+    juce::ComboBox* makeDestinationCombo(const juce::String& id)
+    {
+        auto c = std::make_unique<juce::ComboBox>();
+        if (auto* param = proc.apvts.getParameter(id))
+        {
+            struct Group
+            {
+                const char* prefix;
+                const char* title;
+                juce::PopupMenu menu;
+            };
+            std::array<Group, 3> groups{
+                {{"Layer ", "Layers", {}}, {"Amp ", "Amp Envelope", {}}, {"Loop ", "Loop", {}}}};
+            const auto names = param->getAllValueStrings();
+            for (int i = 0; i < names.size(); ++i)
+            {
+                auto group = std::find_if(groups.begin(), groups.end(), [&](const Group& g)
+                                          { return names[i].startsWith(g.prefix); });
+                if (group == groups.end())
+                    c->addItem(names[i], i + 1);
+                else
+                {
+                    // A line between one layer's entries and the next layer's.
+                    if (names[i].startsWith("Layer ") && names[i].endsWith(" Level") &&
+                        group->menu.getNumItems() > 0)
+                        group->menu.addSeparator();
+                    group->menu.addItem(i + 1, names[i]);
+                }
+            }
+            c->getRootMenu()->addSeparator();
+            for (auto& g : groups)
+                c->getRootMenu()->addSubMenu(g.title, g.menu);
+        }
+        auto* ptr = c.get();
+        pendingControl = std::move(c);
+        return ptr;
+    }
+
     juce::Button* makeToggle()
     {
         auto t = std::make_unique<OnOffButton>();
@@ -1350,7 +1391,8 @@ private:
     void tCombo(Section& s, const juce::String& base, const juce::String& name,
                 const juce::String& tip = {})
     {
-        auto* cb = makeCombo(trackId(0, base));
+        auto* cb = base.endsWith("_dest") ? makeDestinationCombo(trackId(0, base))
+                                          : makeCombo(trackId(0, base));
         cb->setComponentID(base);
         perTrackCombos.push_back({cb, base});
         place(s, name, tip);
@@ -1521,8 +1563,9 @@ private:
                   "out, 0 = off.");
             tCombo(s, lfo + "dest", "Dest",
                    "What this LFO modulates: Sample (which layer plays on each hit), Pitch, "
-                   "Cutoff, Filter Type, Reso, Level, Pan or a send. LFO 2 can also change "
-                   "LFO 1's speed or depth.");
+                   "Cutoff, Filter Type, Reso, Level, Pan or a send; one layer's level, pan "
+                   "or tune; the amp envelope; the loop points. LFO 2 can also change LFO 1's "
+                   "speed or depth.");
             tKnob(s, lfo + "phase", "Phase",
                   "Start phase of the wave (0-127; 64 = half way). With the Random wave this "
                   "is the slew: how smoothly it glides to each new value.");
@@ -1533,7 +1576,8 @@ private:
             tKnob(s, lfo + "depth", "Depth",
                   "Modulation depth and direction (-64..63). At 64: Sample = 8 layers, Pitch "
                   "= 24 semitones, Cutoff = 4 octaves, Filter Type = full sweep, Level = 24 "
-                  "dB, Pan = full side, sends = full, LFO1 Speed = 2 octaves.");
+                  "dB, Pan = full side, sends = full, LFO1 Speed = 2 octaves, Amp = full "
+                  "knob travel, Loop = the whole sample.");
         }
         {
             auto& s = newSection("Loop", kGlobalTab);

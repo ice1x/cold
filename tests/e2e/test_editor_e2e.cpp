@@ -527,3 +527,42 @@ TEST_CASE("The editor is drawn in Cold's palette", "[editor][e2e][identity]")
     REQUIRE(lf.findColour(juce::Slider::rotarySliderFillColourId) == p::accent());
     REQUIRE(lf.findColour(juce::TooltipWindow::backgroundColourId) == p::surface());
 }
+
+TEST_CASE("Every LFO destination in the menu selects its parameter choice", "[editor][e2e][lfo]")
+{
+    juce::ScopedJuceInitialiser_GUI gui;
+    ColdAudioProcessor proc;
+    std::unique_ptr<juce::AudioProcessorEditor> editor(proc.createEditor());
+    clickTab(editor.get(), "tabMod");
+    for (const char* base : {"lfo1_dest", "lfo2_dest"})
+    {
+        const juce::String id = juce::String("t0_") + base;
+        auto* choice = dynamic_cast<juce::AudioParameterChoice*>(proc.apvts.getParameter(id));
+        auto* combo = dynamic_cast<juce::ComboBox*>(findById(editor.get(), base));
+        REQUIRE(choice != nullptr);
+        REQUIRE(combo != nullptr);
+        REQUIRE(combo->getNumItems() == choice->choices.size());
+        // Every name is readable: the text area is wider than the longest one.
+        const auto font = combo->getLookAndFeel().getComboBoxFont(*combo);
+        for (const auto& name : choice->choices)
+        {
+            INFO(name << " in " << combo->getWidth() << " px");
+            REQUIRE(juce::GlyphArrangement::getStringWidth(font, name) <
+                    static_cast<float>(combo->getWidth() - 40));
+        }
+        for (int i = choice->choices.size() - 1; i >= 0; --i)
+        {
+            INFO(base << " choice " << i);
+            combo->setSelectedItemIndex(i, juce::sendNotificationSync);
+            REQUIRE(choice->getIndex() == i);
+            REQUIRE(combo->getText() == choice->choices[i]);
+        }
+
+        // Layers, Amp Envelope and Loop are submenus of the list.
+        juce::StringArray submenus;
+        for (juce::PopupMenu::MenuItemIterator it(*combo->getRootMenu()); it.next();)
+            if (it.getItem().subMenu != nullptr)
+                submenus.add(it.getItem().text);
+        REQUIRE(submenus == juce::StringArray{"Layers", "Amp Envelope", "Loop"});
+    }
+}

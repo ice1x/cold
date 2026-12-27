@@ -117,17 +117,52 @@ void Engine::applyLayerSettings(size_t voiceIndex, const Layer& layer)
     state.ownFilter = layer.filterOverride;
 
     // Curves and velocity stay shared.
-    if (layer.ampOverride)
-    {
-        voice.setAmpEnvelope(layer.ampAttack, layer.ampDecay, layer.ampSustain, layer.ampRelease);
-        voice.setAmpEnvelopeDAH(layer.ampDelay, layer.ampHold);
-    }
-    else if (state.ownAmp)
-    {
-        voice.setAmpEnvelope(ampAttack, ampDecay, ampSustain, ampRelease);
-        voice.setAmpEnvelopeDAH(ampDelay, ampHold);
-    }
     state.ownAmp = layer.ampOverride;
+    state.amp = {layer.ampDelay, layer.ampAttack,  layer.ampHold,
+                 layer.ampDecay, layer.ampSustain, layer.ampRelease};
+    applyAmpEnvelope(voiceIndex);
+}
+
+namespace
+{
+// Move an envelope time along its knob: `travel` = 1 is the whole range.
+float moveStageTime(float seconds, float travel)
+{
+    if (travel == 0.0f)
+        return seconds;
+    const float skew =
+        std::log(0.5f) / std::log(Engine::kMidStageSeconds / Engine::kMaxStageSeconds);
+    const float knob = std::pow(std::max(0.0f, seconds) / Engine::kMaxStageSeconds, skew);
+    return Engine::kMaxStageSeconds * std::pow(std::clamp(knob + travel, 0.0f, 1.0f), 1.0f / skew);
+}
+
+constexpr std::array<ModDestination, 5> kAmpDestinations{
+    ModDestination::AmpAttack, ModDestination::AmpHold, ModDestination::AmpDecay,
+    ModDestination::AmpSustain, ModDestination::AmpRelease};
+} // namespace
+
+void Engine::applyAmpEnvelope(size_t voiceIndex)
+{
+    const auto& state = voiceLayers[voiceIndex];
+    const AmpShape amp = state.ownAmp ? state.amp : AmpShape{ampDelay, ampAttack,  ampHold,
+                                                             ampDecay, ampSustain, ampRelease};
+    auto& voice = voices[voiceIndex];
+    voice.setAmpEnvelope(moveStageTime(amp.attack, ampMod[0]), moveStageTime(amp.decay, ampMod[2]),
+                         std::clamp(amp.sustain + ampMod[3], 0.0f, 1.0f),
+                         moveStageTime(amp.release, ampMod[4]));
+    voice.setAmpEnvelopeDAH(amp.delay, moveStageTime(amp.hold, ampMod[1]));
+}
+
+void Engine::readAmpModulation()
+{
+    ampMod.fill(0.0f);
+    for (size_t l = 0; l < modMatrices.size(); ++l)
+        if (modMatrices[l].hasRoutes())
+        {
+            const float source = lfos[l].peek() * (l == 0 ? lfo1DepthScale : 1.0f);
+            for (size_t d = 0; d < ampMod.size(); ++d)
+                ampMod[d] += modMatrices[l].sum(kAmpDestinations[d], source);
+        }
 }
 
 void Engine::setLoopMode(SampleVoice::LoopMode mode)
@@ -161,7 +196,7 @@ void Engine::setAmpEnvelope(float attackSeconds, float decaySeconds, float susta
     ampRelease = releaseSeconds;
     for (size_t i = 0; i < voices.size(); ++i)
         if (!voiceLayers[i].ownAmp)
-            voices[i].setAmpEnvelope(ampAttack, ampDecay, ampSustain, ampRelease);
+            applyAmpEnvelope(i);
 }
 
 void Engine::setAmpEnvelopeDAH(float delaySeconds, float holdSeconds)
@@ -170,7 +205,7 @@ void Engine::setAmpEnvelopeDAH(float delaySeconds, float holdSeconds)
     ampHold = holdSeconds;
     for (size_t i = 0; i < voices.size(); ++i)
         if (!voiceLayers[i].ownAmp)
-            voices[i].setAmpEnvelopeDAH(ampDelay, ampHold);
+            applyAmpEnvelope(i);
 }
 
 void Engine::setAmpCurves(float attackCurve, float decayCurve, float releaseCurve)
@@ -249,11 +284,11 @@ void Engine::setLfoFade(int index, float fade)
         lfos[static_cast<size_t>(index)].setFade(fade);
 }
 
-void Engine::addModRoute(int index, ModDestination destination, float amount)
+void Engine::addModRoute(int index, ModDestination destination, float amount, int layer)
 {
     if (!validLfo(index))
         return;
-    modMatrices[static_cast<size_t>(index)].addRoute(destination, amount);
+    modMatrices[static_cast<size_t>(index)].addRoute(destination, amount, layer);
     if (destination == ModDestination::SampleSelect)
         lfoToSampleSelect[static_cast<size_t>(index)] = amount; // read at note time
 }
@@ -369,8 +404,7 @@ void Engine::configureVoice(int voiceIndex, int sampleIndex)
     voice.setReversed(reversePlayback);
     if (loopEndFrame > loopStartFrame)
         voice.setLoopPoints(loopStartFrame, loopEndFrame);
-    voice.setAmpEnvelope(ampAttack, ampDecay, ampSustain, ampRelease);
-    voice.setAmpEnvelopeDAH(ampDelay, ampHold);
+    applyAmpEnvelope(static_cast<size_t>(voiceIndex));
     voice.setAmpCurves(ampAttackCurve, ampDecayCurve, ampReleaseCurve);
     voice.setAmpVelocity(ampVelocity);
     voice.setModEnvelope(modAttack, modDecay, modSustain, modRelease);
@@ -465,6 +499,7 @@ void Engine::noteOn(int midiNote, float velocity, int rootNote)
     // Trig/Hold/OneShot affect the sample-select peek and the block modulation.
     for (auto& l : lfos)
         l.noteTrigger();
+    readAmpModulation(); // the first envelope stage starts with the note
 
     if (layerStackMode == LayerMode::Stack && !layers.empty())
     {
@@ -493,6 +528,7 @@ void Engine::noteOn(int midiNote, float velocity, int rootNote)
 
     const int index = allocateVoice();
     configureVoice(index, currentIndex);
+    voiceLayers[static_cast<size_t>(index)].sampleIndex = currentIndex;
     voiceNote[static_cast<size_t>(index)] = midiNote;
     voiceAge[static_cast<size_t>(index)] = ++noteCounter;
     auto& voice = voices[static_cast<size_t>(index)];
@@ -628,6 +664,12 @@ void Engine::renderNextBlock(float* const* out, int numOutChannels, int startSam
     float levelDb = 0.0f;
     float pan = 0.0f;
     std::array<float, 2> send{};
+    std::array<float, kModLayers> layerDb{};
+    std::array<float, kModLayers> layerPan{};
+    std::array<float, kModLayers> layerTune{};
+    float loopStart = 0.0f;
+    float loopEnd = 0.0f;
+    ampMod.fill(0.0f);
     float lfo1SpeedOctaves = 0.0f;
     float lfo1DepthOffset = 0.0f;
     for (int l = kNumLfos - 1; l >= 0; --l)
@@ -657,6 +699,17 @@ void Engine::renderNextBlock(float* const* out, int numOutChannels, int startSam
         resonanceOffset += matrix.sum(ModDestination::Resonance, source);
         levelDb += matrix.sum(ModDestination::Level, source);
         pan += matrix.sum(ModDestination::Pan, source);
+        for (int layer = 0; layer < kModLayers; ++layer)
+        {
+            const auto n = static_cast<size_t>(layer);
+            layerDb[n] += matrix.sum(ModDestination::LayerLevel, source, layer);
+            layerPan[n] += matrix.sum(ModDestination::LayerPan, source, layer);
+            layerTune[n] += matrix.sum(ModDestination::LayerTune, source, layer);
+        }
+        for (size_t d = 0; d < ampMod.size(); ++d)
+            ampMod[d] += matrix.sum(kAmpDestinations[d], source);
+        loopStart += matrix.sum(ModDestination::LoopStart, source);
+        loopEnd += matrix.sum(ModDestination::LoopEnd, source);
         send[0] += matrix.sum(ModDestination::DelaySend, source);
         send[1] += matrix.sum(ModDestination::ReverbSend, source);
     }
@@ -671,7 +724,14 @@ void Engine::renderNextBlock(float* const* out, int numOutChannels, int startSam
         for (int i = 0; i < polyphony(); ++i)
         {
             auto& voice = voices[static_cast<size_t>(i)];
-            voice.setPitchModSemitones(pitchSemitones);
+            const int layer = voiceLayers[static_cast<size_t>(i)].sampleIndex;
+            const bool isLayer = layer >= 0 && layer < kModLayers;
+            const auto n = static_cast<size_t>(isLayer ? layer : 0);
+            voice.setPitchModSemitones(pitchSemitones + (isLayer ? layerTune[n] : 0.0f));
+            voice.setLevelPanMod(isLayer ? std::pow(10.0f, layerDb[n] / 20.0f) : 1.0f,
+                                 isLayer ? layerPan[n] : 0.0f);
+            voice.setLoopMod(loopStart, loopEnd);
+            applyAmpEnvelope(static_cast<size_t>(i));
             // Modulate each voice around its OWN base filter, so stacked layers with
             // independent filters stay independent under the shared track LFOs.
             voice.setFilterLfoMod(cutoffOctaves, typeOffset, resonanceOffset);
