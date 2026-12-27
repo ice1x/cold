@@ -1331,3 +1331,62 @@ TEST_CASE("Engine select range covers the whole list by default",
     engine.noteOn(kRootNote, 1.0f, kRootNote);
     REQUIRE(engine.currentSampleIndex() == 1);
 }
+
+TEST_CASE("Engine layer overrides survive the shared setters and follow layer edits",
+          "[engine][dsp][unit][stack][filter]")
+{
+    // A 6 kHz-ish square: loud through an open filter, nearly silent at 50 Hz.
+    SourceSample s = makeConstant(48000);
+    for (size_t i = 0; i < s.channels[0].size(); ++i)
+        s.channels[0][i] = (i / 4) % 2 == 0 ? 0.5f : -0.5f;
+    Engine engine;
+    engine.prepare(48000.0);
+    engine.setPolyphony(2);
+    engine.setSample(s.data(), s.numChannels(), s.numFrames(), 48000.0);
+    engine.setFilter(20000.0f, 0.707f, 0.0f);
+
+    Engine::Layer layer;
+    layer.filterOverride = true;
+    layer.cutoffHz = 50.0f;
+    layer.ampOverride = true;
+    layer.ampRelease = 1.0f;
+    engine.setLayerMode(Engine::LayerMode::Stack);
+    engine.setLayers({layer});
+    engine.noteOn(kRootNote);
+
+    auto peakAfter = [&]
+    {
+        // What the processor does every block: shared setters, then the layer list.
+        for (int b = 0; b < 8; ++b)
+        {
+            engine.setAmpEnvelope(0.0f, 0.0f, 1.0f, 0.0f);
+            engine.setAmpEnvelopeDAH(0.0f, 0.0f);
+            engine.setFilter(20000.0f, 0.707f, 0.0f);
+            render(engine, 512);
+        }
+        const auto out = render(engine, 512);
+        float peak = 0.0f;
+        for (float v : out)
+            peak = std::max(peak, std::abs(v));
+        return peak;
+    };
+    REQUIRE(peakAfter() < 0.05f);
+
+    // Editing the layer moves the held note too.
+    layer.cutoffHz = 20000.0f;
+    engine.setLayers({layer});
+    REQUIRE(peakAfter() > 0.3f);
+
+    // Switching the layer's filter off returns the voice to the shared filter.
+    layer.cutoffHz = 50.0f;
+    engine.setLayers({layer});
+    REQUIRE(peakAfter() < 0.05f);
+    layer.filterOverride = false;
+    engine.setLayers({layer});
+    REQUIRE(peakAfter() > 0.3f);
+
+    // The layer's own release still applies at note-off (the shared one is 0).
+    engine.noteOff(kRootNote);
+    render(engine, 512);
+    REQUIRE(engine.activeVoiceCount() == 1);
+}

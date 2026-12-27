@@ -264,6 +264,10 @@ private:
     void triggerStack(int midiNote, float velocity, int rootNote); // Stack-mode note-on
     void triggerLayer(const Layer& layer, int midiNote, float velocity,
                       int rootNote); // fire one layer on its own voice
+    // Apply a layer's own filter / amp envelope to a voice, or the track's shared
+    // ones where the layer has none, and record which of the two the voice uses.
+    void applyLayerSettings(size_t voiceIndex, const Layer& layer);
+    void refreshLayerVoices(); // push edited layer settings to the sounding voices
     void triggerRoundRobin(int midiNote, float velocity, int rootNote); // RoundRobin note-on
     void triggerVelocity(int midiNote, float velocity, int rootNote);   // Velocity note-on
     [[nodiscard]] int selectSampleIndex() const; // note-time index from the LFO/mod
@@ -271,6 +275,18 @@ private:
     std::vector<SampleVoice> voices;
     std::vector<int> voiceNote;          // MIDI note each voice was triggered with (-1 idle)
     std::vector<std::uint64_t> voiceAge; // start order, for oldest-first stealing
+
+    // Which layer a voice plays and which shared settings that layer replaces. The
+    // shared setters skip the replaced ones, so a layer keeps its own filter and
+    // envelope for the whole note.
+    struct VoiceLayer
+    {
+        int position = -1; // in `layers`; -1 = not a layer voice
+        int sampleIndex = -1;
+        bool ownFilter = false;
+        bool ownAmp = false;
+    };
+    std::vector<VoiceLayer> voiceLayers;
 
     std::uint64_t noteCounter = 0;
 
@@ -335,6 +351,7 @@ private:
 
     std::array<Lfo, kNumLfos> lfos;
     std::array<ModMatrix, kNumLfos> modMatrices;
+    bool voicesModulated = false; // the last block left LFO offsets on the voices
 
     BitCrusher bitCrusher;                      // per-track lo-fi, applied first in the FX chain
     Saturator saturator;                        // per-track drive, applied pre-compressor

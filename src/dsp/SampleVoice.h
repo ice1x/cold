@@ -187,7 +187,8 @@ public:
 
 private:
     [[nodiscard]] float readInterpolated(int channel, double pos) const;
-    void updateStep(); // recompute step from baseStep + pitchMod + tuneMod
+    void updateStep();  // recompute step from baseStep + pitchMod + tuneMod
+    void applyFilter(); // push base filter + LFO / velocity / wheel offsets to the filters
 
     const float* const* sourceChannels = nullptr;
     int sourceNumChannels = 0;
@@ -262,7 +263,6 @@ private:
     float lfoCutoffOct = 0.0f;
     float lfoTypeOff = 0.0f;
     float lfoResonanceOff = 0.0f;
-    bool hasLfoFilterMod = false;
     float baseResonance = 0.707f; // resonance captured from setFilter
 };
 
